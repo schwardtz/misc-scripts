@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Flamingo Lagoon</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#5cbcbc;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;position:fixed;inset:0}
+  #hint{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);font:500 15px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;
+    color:#fff;background:rgba(0,45,55,.32);padding:10px 18px;border-radius:999px;letter-spacing:.02em;pointer-events:none;
+    transition:opacity 1.4s ease;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);white-space:nowrap}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Glide your cursor or finger over the flamingos</div>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const sh = document.createElement('canvas'), sx = sh.getContext('2d');   // shadow layer
+const bg = document.createElement('canvas'), bx = bg.getContext('2d');   // static water
+const hint = document.getElementById('hint');
+
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const angDiff = (a, b) => { let d = b - a; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU; return d; };
+
+let W = 0, H = 0, DPR = 1, S = 1;       // S = global bird scale
+const LIGHT = { x: 16, y: 24 };         // shadow offset (css px at S=1)
+const birds = [], ripples = [];
+
+/* ---------------- background ---------------- */
+function paintBackground() {
+  bx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const g = bx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, '#86d6cf'); g.addColorStop(.5, '#62c2c0'); g.addColorStop(1, '#3fa6ae');
+  bx.fillStyle = g; bx.fillRect(0, 0, W, H);
+  const blob = (x, y, r, col) => {
+    const rg = bx.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)');
+    bx.fillStyle = rg; bx.fillRect(x - r, y - r, r * 2, r * 2);
+  };
+  const area = Math.max(1, W * H / 250000);
+  for (let i = 0; i < 6 * area; i++) blob(rand(0, W), rand(0, H), rand(120, 340), 'rgba(236,222,180,0.22)');
+  for (let i = 0; i < 4 * area; i++) blob(rand(0, W), rand(0, H), rand(140, 380), 'rgba(18,95,115,0.20)');
+  for (let i = 0; i < W * H / 260; i++) {
+    bx.fillStyle = Math.random() < .5 ? 'rgba(255,255,255,0.05)' : 'rgba(0,50,60,0.06)';
+    bx.fillRect(rand(0, W), rand(0, H), rand(1, 2.4), rand(1, 2.4));
+  }
+}
+
+const glints = Array.from({ length: 7 }, () => ({ x: Math.random(), y: Math.random(), r: rand(.18, .38), sx: rand(-.006, .006), sy: rand(-.004, .004), p: rand(0, TAU) }));
+function drawGlints(t, dt) {
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const g of glints) {
+    g.x = (g.x + g.sx * dt + 1.4) % 1.4 - .2; g.y = (g.y + g.sy * dt + 1.4) % 1.4 - .2;
+    const x = g.x * W, y = g.y * H, r = g.r * Math.max(W, H);
+    const a = .035 + .02 * Math.sin(t * .4 + g.p);
+    const rg = ctx.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, `rgba(200,255,245,${a})`); rg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = rg; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  ctx.restore();
+}
+
+/* ---------------- ripples ---------------- */
+function ripple(x, y, R, a = .35, life = 1.6) {
+  if (ripples.length > 220) ripples.shift();
+  ripples.push({ x, y, R, a, life, age: 0 });
+}
+function drawRipples(dt) {
+  ctx.save();
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const r = ripples[i]; r.age += dt;
+    const k = r.age / r.life;
+    if (k >= 1) { ripples.splice(i, 1); continue; }
+    const e = 1 - Math.pow(1 - k, 2.2);
+    ctx.globalAlpha = r.a * (1 - k) * (1 - k);
+    ctx.lineWidth = Math.max(.6, 1.6 * S * (1 - k * .6));
+    ctx.strokeStyle = '#eafffb';
+    ctx.beginPath(); ctx.ellipse(r.x, r.y, 2 + r.R * e, (2 + r.R * e) * .82, 0, 0, TAU); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* ---------------- flamingos ---------------- */
+function makeBird(x, y) {
+  const tint = rand(-1, 1);
+  return {
+    x, y, h: rand(0, TAU), v: 0, size: rand(.88, 1.1), seed: rand(0, 100),
+    mode: Math.random() < .55 ? 'walk' : 'feed', modeT: rand(1, 8),
+    wnT: rand(0, 100), step: rand(0, TAU), feed: 0, sway: rand(0, TAU), neckSide: Math.random() < .5 ? -1 : 1,
+    w: 0, wv: 0, open: false, lastHit: -99, hold: .8, openStart: -99, flap: 0, flapAmp: 0,
+    startle: 0, fleeX: 0, fleeY: 0, ruffle: 0, wasOpen: false, nextPeck: rand(.3, 1.5),
+    cBody: `hsl(350,${80 + tint * 6}%,${87 + tint * 3}%)`,
+    cEdge: `hsl(349,${78 + tint * 6}%,${77 + tint * 3}%)`,
+    cCov1: `hsl(351,95%,${68 + tint * 4}%)`,
+    cCov2: `hsl(352,92%,${55 + tint * 4}%)`,
+    cHead: `hsl(350,80%,${84 + tint * 3}%)`,
+  };
+}
+
+function syncBirdCount() {
+  const n = Math.round(clamp(W * H / (36000 * S * S), 8, 46));
+  while (birds.length > n) birds.pop();
+  let tries = 0;
+  while (birds.length < n && tries++ < 4000) {
+    const x = rand(60, W - 60), y = rand(60, H - 60);
+    if (birds.every(b => Math.hypot(b.x - x, b.y - y) > 70 * S)) birds.push(makeBird(x, y));
+  }
+  for (const b of birds) { b.x = clamp(b.x, 20, W - 20); b.y = clamp(b.y, 20, H - 20); }
+}
+
+function resize() {
+  W = innerWidth; H = innerHeight; DPR = Math.min(devicePixelRatio || 1, 2);
+  for (const c of [cv, sh, bg]) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR); }
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  S = clamp(Math.min(W, H) / 820, .5, 1.25);
+  paintBackground(); syncBirdCount();
+}
+
+/* hit test in bird-local space; open wings widen the target */
+function hits(b, px, py) {
+  const dx = px - b.x, dy = py - b.y, c = Math.cos(-b.h), s = Math.sin(-b.h), k = S * b.size;
+  const lx = (dx * c - dy * s) / k, ly = (dx * s + dy * c) / k;
+  const ry = 15 + Math.min(1, b.w) * 50, rx = 32 + Math.min(1, b.w) * 6;
+  if (((lx + 2) / rx) ** 2 + (ly / ry) ** 2 < 1) return true;
+  const hx = lx - 36; return hx * hx + ly * ly < 13 * 13;
+}
+
+function touch(b, t, px, py, pvx, pvy) {
+  if (!b.open) {
+    b.open = true; b.wasOpen = true;
+    if (b.w < .5) { b.openStart = t; b.flap = 0; }
+    b.hold = rand(.45, 1.05);
+    b.startle = 1; b.mode = 'walk'; b.modeT = rand(4, 8);
+    let fx = b.x - px + pvx * .15, fy = b.y - py + pvy * .15;
+    const L = Math.hypot(fx, fy) || 1; b.fleeX = fx / L; b.fleeY = fy / L;
+    ripple(b.x, b.y, 55 * S, .4, 1.8);
+    if (hint.style.opacity !== '0') hint.style.opacity = '0';
+  }
+  b.lastHit = t;
+}
+
+function update(b, t, dt) {
+  // behaviour mode
+  b.modeT -= dt;
+  if (b.modeT <= 0) { b.mode = b.mode === 'walk' ? 'feed' : 'walk'; b.modeT = b.mode === 'walk' ? rand(3, 10) : rand(2, 7); }
+  const feedT = (b.mode === 'feed' && b.startle < .15 && b.w < .1) ? 1 : 0;
+  b.feed += (feedT - b.feed) * Math.min(1, dt * (feedT ? 1.6 : 4));
+  b.sway += dt * lerp(1.1, 3.2, b.feed);
+
+  // wings: release after hold, springs for open / close
+  if (b.open && t - b.lastHit > b.hold && t - b.openStart > .85) b.open = false;
+  const target = b.open ? 1 : 0, k = b.open ? 120 : 26, c = b.open ? 13 : 9.6;
+  b.wv += (k * (target - b.w) - c * b.wv) * dt; b.w += b.wv * dt;
+  if (b.w < 0) { b.w = 0; b.wv *= -.15; }
+  if (b.w > 1.07) { b.w = 1.07; b.wv = 0; }
+  b.flap += dt * 10;
+  b.flapAmp = b.open || b.w > .3 ? Math.exp(-(t - b.openStart) * 1.15) : 0;
+  if (b.wasOpen && !b.open && b.w < .04) { b.wasOpen = false; b.ruffle = 1; }
+  b.ruffle = Math.max(0, b.ruffle - dt * 2.6);
+
+  // steering
+  let spd = b.mode === 'walk' ? 22 : 3;
+  spd = spd * (1 - .45 * Math.min(1, b.w)) + b.startle * 46;
+  spd *= S * b.size * lerp(1, .25, b.feed);
+  b.v += (spd - b.v) * Math.min(1, dt * 1.6);
+
+  b.wnT += dt * .22;
+  const wn = Math.sin(b.wnT * 1.3 + b.seed) * .7 + Math.sin(b.wnT * .47 + b.seed * 2.1) * .6;
+  let dx = Math.cos(b.h + wn * .9), dy = Math.sin(b.h + wn * .9);
+  let cx = 0, cy = 0, ax = 0, ay = 0, nc = 0;
+  const RS = 62 * S, RC = 230 * S;
+  for (const o of birds) {
+    if (o === b) continue;
+    const ox = b.x - o.x, oy = b.y - o.y, d = Math.hypot(ox, oy);
+    if (d < 0.01 || d > RC) continue;
+    if (d < RS) { const f = (1 - d / RS) * 3.2 / d; dx += ox * f; dy += oy * f; }
+    cx += o.x; cy += o.y; ax += Math.cos(o.h); ay += Math.sin(o.h); nc++;
+    if (d < 32 * S) { const p = (32 * S - d) * .5 / d; b.x += ox * p * dt * 6; b.y += oy * p * dt * 6; }
+  }
+  if (nc) {
+    let kx = cx / nc - b.x, ky = cy / nc - b.y; const kl = Math.hypot(kx, ky) || 1;
+    dx += kx / kl * .28 + ax / nc * .35; dy += ky / kl * .28 + ay / nc * .35;
+  }
+  const m = 110 * S;
+  if (b.x < m) dx += (m - b.x) / m * 3; if (b.x > W - m) dx -= (b.x - (W - m)) / m * 3;
+  if (b.y < m) dy += (m - b.y) / m * 3; if (b.y > H - m) dy -= (b.y - (H - m)) / m * 3;
+  if (b.startle > .05) { dx += b.fleeX * b.startle * 2.6; dy += b.fleeY * b.startle * 2.6; }
+
+  const turn = (.85 + b.startle * 2.8) * dt * lerp(1, .3, b.feed);
+  b.h += clamp(angDiff(b.h, Math.atan2(dy, dx)), -turn, turn);
+  b.x += Math.cos(b.h) * b.v * dt; b.y += Math.sin(b.h) * b.v * dt;
+  b.startle = Math.max(0, b.startle - dt * .55);
+
+  // walking cycle & ripples from footsteps
+  const prev = Math.sin(b.step);
+  b.step += b.v * dt / (8.5 * S * b.size);
+  const cur = Math.sin(b.step);
+  if (prev * cur < 0 && b.v > 4 * S) {
+    const side = cur > 0 ? 1 : -1, ph = b.h + Math.PI / 2;
+    ripple(b.x + Math.cos(ph) * side * 4 * S + Math.cos(b.h) * 6 * S, b.y + Math.sin(ph) * side * 4 * S + Math.sin(b.h) * 6 * S, 16 * S, .22, 1.1);
+  }
+  // feeding dabs
+  if (b.feed > .75) {
+    b.nextPeck -= dt;
+    if (b.nextPeck <= 0) {
+      b.nextPeck = rand(.35, 1.4);
+      const hp = headLocal(b), k2 = S * b.size, c2 = Math.cos(b.h), s2 = Math.sin(b.h);
+      ripple(b.x + (hp.x * c2 - hp.y * s2) * k2, b.y + (hp.x * s2 + hp.y * c2) * k2, 20 * S, .3, 1.4);
+    }
+  }
+}
+
+function headLocal(b) {
+  const bob = Math.sin(b.step * 2) * 1.6 * (1 - b.feed) * Math.min(1, b.v / (10 * S));
+  let hx = lerp(40 + bob, 30, b.feed), hy = Math.sin(b.sway) * lerp(2.2, 5, b.feed);
+  hx = lerp(hx, 31, Math.min(1, b.w) * .6);           // neck raised while displaying
+  return { x: hx, y: hy };
+}
+
+/* ---------------- drawing ---------------- */
+function feather(c, bx_, by_, tx, ty, wd) {
+  const dx = tx - bx_, dy = ty - by_, L = Math.hypot(dx, dy) || 1, nx = -dy / L * wd, ny = dx / L * wd;
+  c.moveTo(bx_ + nx * .5, by_ + ny * .5);
+  c.quadraticCurveTo(bx_ + dx * .6 + nx, by_ + dy * .6 + ny, tx, ty);
+  c.quadraticCurveTo(bx_ + dx * .6 - nx, by_ + dy * .6 - ny, bx_ - nx * .5, by_ - ny * .5);
+  c.closePath();
+}
+
+function drawWing(c, b, side, w, spanF, shadow) {
+  const Sx = 6, Sy = side * 7;
+  const L1 = lerp(8, 14, w), L2 = lerp(8, 17, w), L3 = lerp(10, 20, w);
+  const a1 = lerp(2.95, 1.2, w), a2 = lerp(3.0, 1.5, w), a3 = lerp(3.08, 1.85, w);
+  const P = [[Sx, Sy]];
+  let x = Sx, y = Sy;
+  for (const [a, L] of [[a1, L1], [a2, L2], [a3, L3]]) { x += Math.cos(a) * L; y += side * Math.sin(a) * L; P.push([x, y]); }
+  for (const p of P) p[1] = Sy + (p[1] - Sy) * spanF;
+
+  const N = 15, F = [];
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1), tt = .35 + u * 2.65, seg = Math.min(2, Math.floor(tt)), f = tt - seg;
+    const fx = lerp(P[seg][0], P[seg + 1][0], f), fy = lerp(P[seg][1], P[seg + 1][1], f);
+    const fo = u < .5 ? Math.PI - .08 - u * .35 : lerp(Math.PI - .26, 2.5, (u - .5) * 2);
+    const fa = lerp(Math.PI + .2 * u, fo, w);
+    const len = lerp(lerp(7, 12, u), u < .5 ? lerp(20, 22, u * 2) : lerp(23, 25, (u - .5) * 2), w);
+    F.push([fx, fy, fx + Math.cos(fa) * len, fy + side * Math.sin(fa) * len * spanF, u]);
+  }
+  const ink = shadow ? '#000' : null;
+  // flight feathers (black primaries & secondaries)
+  c.fillStyle = ink || '#1c1418';
+  c.beginPath();
+  for (let i = N - 1; i >= 0; i--) feather(c, F[i][0], F[i][1], F[i][2], F[i][3], lerp(3, 4.4, w));
+  c.fill();
+  if (!shadow && w > .15) {   // subtle sheen on secondaries
+    c.fillStyle = `rgba(90,60,75,${.35 * Math.min(1, w)})`;
+    c.beginPath();
+    for (let i = 6; i >= 0; i--) { const f = F[i]; feather(c, f[0], f[1], lerp(f[0], f[2], .8), lerp(f[1], f[3], .8), 1.4); }
+    c.fill();
+  }
+  // greater coverts (deep pink) then lesser coverts (lighter)
+  const layer = (qf, fill) => {
+    c.beginPath(); c.moveTo(Sx - 5, Sy * .55);
+    for (const p of P) c.lineTo(p[0], p[1]);
+    for (let i = N - 1; i >= 0; i--) {
+      const f = F[i], u = f[4], q = qf * (u < .5 ? .58 : lerp(.58, .3, (u - .5) * 2));
+      c.lineTo(lerp(f[0], f[2], q), lerp(f[1], f[3], q));
+    }
+    c.closePath(); c.fillStyle = fill; c.fill();
+  };
+  if (shadow) { layer(1, '#000'); return; }
+  const g1 = c.createRadialGradient(Sx, Sy, 2, Sx, Sy, 18 + 40 * w);
+  g1.addColorStop(0, b.cCov1); g1.addColorStop(1, b.cCov2);
+  layer(1, g1);
+  const g2 = c.createRadialGradient(Sx, Sy, 1, Sx, Sy, 12 + 30 * w);
+  g2.addColorStop(0, b.cBody); g2.addColorStop(1, b.cCov1);
+  layer(.5, g2);
+  // feather hints on the coverts
+  if (w > .25) {
+    c.strokeStyle = `rgba(150,20,50,${.25 * Math.min(1, w)})`; c.lineWidth = .6; c.beginPath();
+    for (let i = 1; i < N; i += 2) {
+      const f = F[i], u = f[4], q = (u < .5 ? .58 : lerp(.58, .3, (u - .5) * 2));
+      c.moveTo(lerp(f[0], f[2], q * .55), lerp(f[1], f[3], q * .55)); c.lineTo(lerp(f[0], f[2], q * .95), lerp(f[1], f[3], q * .95));
+    }
+    c.stroke();
+  }
+}
+
+function drawBird(c, b, t, shadow) {
+  const k = S * b.size, w = clamp(b.w, 0, 1.07);
+  const spanF = 1 - .34 * b.flapAmp * (.5 - .5 * Math.cos(b.flap));
+  c.save();
+  c.translate(b.x, b.y); c.rotate(b.h + Math.sin(t * 38) * .035 * b.ruffle); c.scale(k, k);
+  const fill = (col) => { c.fillStyle = shadow ? '#000' : col; };
+
+  // tail
+  fill(b.cBody); c.beginPath(); c.ellipse(-22, 0, 7.5, 6, 0, 0, TAU); c.fill();
+  // wings
+  if (w > .002 || true) { drawWing(c, b, -1, w, spanF, shadow); drawWing(c, b, 1, w, spanF, shadow); }
+  // body
+  if (shadow) fill('#000'); else {
+    const g = c.createRadialGradient(2, -2, 2, 0, 0, 26);
+    g.addColorStop(0, b.cBody); g.addColorStop(1, b.cEdge); c.fillStyle = g;
+  }
+  c.beginPath(); c.ellipse(-1, 0, 24 + b.ruffle * 1.5, 11.5 + b.ruffle * 1.5, 0, 0, TAU); c.fill();
+  // back / scapulars covering the wing roots
+  if (!shadow) {
+    const g = c.createRadialGradient(0, 0, 1, -4, 0, 18);
+    g.addColorStop(0, b.cBody); g.addColorStop(1, b.cCov1); c.fillStyle = g;
+    c.globalAlpha = .85; c.beginPath(); c.ellipse(-5, 0, 16, 8.2, 0, 0, TAU); c.fill(); c.globalAlpha = 1;
+  }
+
+  // neck & head (head shadow lands further away: it's held higher)
+  const hp = headLocal(b);
+  let hx = hp.x, hy = hp.y;
+  let ccx = lerp(31, 25, b.feed), ccy = hy * .3 - lerp(5, 2, b.feed) * b.neckSide;
+  if (shadow) {
+    const lift = (1 - b.feed) * .7, cs = Math.cos(-b.h), sn = Math.sin(-b.h);
+    const ox = (LIGHT.x * cs - LIGHT.y * sn) * S / k * lift, oy = (LIGHT.x * sn + LIGHT.y * cs) * S / k * lift;
+    hx += ox; hy += oy; ccx += ox * .5; ccy += oy * .5;
+  }
+  c.lineCap = 'round';
+  c.strokeStyle = shadow ? '#000' : b.cHead;
+  c.lineWidth = lerp(5.4, 4.4, b.feed);
+  c.beginPath(); c.moveTo(17, 0); c.quadraticCurveTo(ccx, ccy, hx, hy); c.stroke();
+  // beak
+  let ux = hx - ccx, uy = hy - ccy; const ul = Math.hypot(ux, uy) || 1; ux /= ul; uy /= ul;
+  const bl = lerp(10, 6.5, b.feed), nx = -uy, ny = ux;
+  const bxp = hx + ux * 2.5, byp = hy + uy * 2.5, tx = bxp + ux * bl, ty = byp + uy * bl;
+  fill('#1c1418');
+  c.beginPath(); c.moveTo(bxp + nx * 1.8, byp + ny * 1.8); c.lineTo(tx, ty); c.lineTo(bxp - nx * 1.8, byp - ny * 1.8); c.closePath(); c.fill();
+  if (!shadow) {
+    const mx = bxp + ux * bl * .55, my = byp + uy * bl * .55;
+    c.fillStyle = '#f1e2d2';
+    c.beginPath(); c.moveTo(bxp + nx * 1.8, byp + ny * 1.8); c.lineTo(mx + nx * .9, my + ny * .9); c.lineTo(mx - nx * .9, my - ny * .9); c.lineTo(bxp - nx * 1.8, byp - ny * 1.8); c.closePath(); c.fill();
+  }
+  // head
+  fill(b.cHead);
+  c.beginPath(); c.arc(hx, hy, lerp(4.3, 3.7, b.feed), 0, TAU); c.fill();
+  if (!shadow) {
+    c.fillStyle = '#e8c24a';
+    for (const sd of [-1, 1]) { c.beginPath(); c.arc(hx + ux * 1.2 + nx * sd * 2.8, hy + uy * 1.2 + ny * sd * 2.8, .7, 0, TAU); c.fill(); }
+  }
+  c.restore();
+}
+
+function drawShadows(t) {
+  sx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  sx.clearRect(0, 0, W, H);
+  const ox = LIGHT.x * S, oy = LIGHT.y * S;
+  sx.strokeStyle = '#000'; sx.lineCap = 'round';
+  for (const b of birds) {
+    // legs: from feet in the water to the body's shadow
+    const k = S * b.size, ph = b.h + Math.PI / 2, mv = Math.min(1, b.v / (8 * S));
+    sx.lineWidth = 1.7 * k; sx.beginPath();
+    for (const sd of [-1, 1]) {
+      const st = Math.sin(b.step + (sd > 0 ? 0 : Math.PI)) * 5 * k * mv;
+      const fx = b.x + Math.cos(ph) * sd * 3.5 * k + Math.cos(b.h) * st, fy = b.y + Math.sin(ph) * sd * 3.5 * k + Math.sin(b.h) * st;
+      sx.moveTo(fx, fy); sx.lineTo(b.x + ox * b.size + Math.cos(ph) * sd * 2 * k, b.y + oy * b.size + Math.sin(ph) * sd * 2 * k);
+    }
+    sx.stroke();
+    sx.save(); sx.translate(ox * b.size, oy * b.size); drawBird(sx, b, t, true); sx.restore();
+  }
+  // tint the silhouettes
+  sx.globalCompositeOperation = 'source-in';
+  sx.fillStyle = '#00323b'; sx.fillRect(0, 0, W, H);
+  sx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = .3; ctx.drawImage(sh, 0, 0, W, H); ctx.globalAlpha = 1;
+}
+
+/* ---------------- input ---------------- */
+const ptr = { x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0, active: false, lastT: 0, rx: -1e9, ry: -1e9, fresh: false };
+function onMove(e) {
+  const x = e.clientX, y = e.clientY;
+  if (!ptr.active) { ptr.px = x; ptr.py = y; }
+  ptr.x = x; ptr.y = y; ptr.active = true;
+  if (Math.hypot(x - ptr.rx, y - ptr.ry) > 46 * S) { ripple(x, y, 22 * S, .18, 1.2); ptr.rx = x; ptr.ry = y; }
+}
+addEventListener('pointermove', onMove, { passive: true });
+addEventListener('pointerdown', e => { ptr.active = false; onMove(e); }, { passive: true });
+addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') ptr.active = false; });
+addEventListener('pointercancel', () => { ptr.active = false; });
+document.addEventListener('pointerleave', () => { ptr.active = false; });
+addEventListener('blur', () => { ptr.active = false; });
+addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+addEventListener('resize', resize);
+
+/* ---------------- loop ---------------- */
+let last = performance.now() / 1000;
+function frame(now) {
+  const t = now / 1000, dt = Math.min(.05, Math.max(0, t - last)); last = t;
+
+  if (ptr.active) {
+    const ddx = ptr.x - ptr.px, ddy = ptr.y - ptr.py, dist = Math.hypot(ddx, ddy);
+    if (dt > 0) { ptr.vx = lerp(ptr.vx, ddx / dt, .5); ptr.vy = lerp(ptr.vy, ddy / dt, .5); }
+    const steps = Math.max(1, Math.ceil(dist / 8));
+    for (const b of birds) {
+      for (let i = 1; i <= steps; i++) {
+        const sx_ = ptr.px + ddx * i / steps, sy_ = ptr.py + ddy * i / steps;
+        if (hits(b, sx_, sy_)) { touch(b, t, sx_, sy_, ptr.vx, ptr.vy); break; }
+      }
+    }
+    ptr.px = ptr.x; ptr.py = ptr.y;
+  }
+  for (const b of birds) update(b, t, dt);
+
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.drawImage(bg, 0, 0, W, H);
+  drawGlints(t, dt);
+  drawRipples(dt);
+  drawShadows(t);
+  const order = birds.slice().sort((a, b) => (a.w - b.w) || (a.y - b.y));
+  for (const b of order) drawBird(ctx, b, t, false);
+
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
