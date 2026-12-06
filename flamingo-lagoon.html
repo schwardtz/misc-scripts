@@ -6,7 +6,7 @@
 <title>Flamingo Flats</title>
 <style>
   /* An aerial drone shot of a flamingo flock on a grey mudflat; pass over a bird and it flashes its red wings. */
-  html,body{margin:0;height:100%;overflow:hidden;background:#918f8c;touch-action:none;-webkit-user-select:none;user-select:none}
+  html,body{margin:0;height:100%;overflow:hidden;background:#918f8b;touch-action:none;-webkit-user-select:none;user-select:none}
   canvas{display:block;position:fixed;inset:0}
   #hint{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);font:500 15px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;
     color:#fff;background:rgba(30,28,26,.35);padding:10px 18px;border-radius:999px;letter-spacing:.01em;pointer-events:none;
@@ -20,7 +20,8 @@
 {
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const bg = document.createElement('canvas'), bx = bg.getContext('2d');   // static mud
-const tr = document.createElement('canvas'), tx = tr.getContext('2d');   // footprint trails
+const tr = document.createElement('canvas'), tx = tr.getContext('2d');   // fresh footprints
+const sh = document.createElement('canvas'), sx = sh.getContext('2d');   // low-res shadow layer (soft by upscaling)
 const hint = document.getElementById('hint');
 
 const TAU = Math.PI * 2;
@@ -30,66 +31,138 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const angDiff = (a, b) => { let d = b - a; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU; return d; };
 
 let W = 0, H = 0, DPR = 1, K = 1;
+const SHS = .4;                       // shadow layer resolution
 const birds = [];
 const flock = { h: -Math.PI / 2, t: rand(0, 100) };
 
 /* ---------------- mudflat ---------------- */
+const seed = rand(0, 1000);
+const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7 + seed) * 43758.5453; return s - Math.floor(s); };
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(hash(ix, iy), hash(ix + 1, iy), ux), lerp(hash(ix, iy + 1), hash(ix + 1, iy + 1), ux), uy);
+}
+function fbm(x, y) { let v = 0, a = .5; for (let o = 0; o < 5; o++) { v += a * vnoise(x, y); x *= 2.03; y *= 2.03; a *= .5; } return v; }
+
 function paintBackground() {
-  bx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  const g = bx.createLinearGradient(0, 0, W * .4, H);
-  g.addColorStop(0, '#9c9b98'); g.addColorStop(.55, '#918f8c'); g.addColorStop(1, '#868481');
-  bx.fillStyle = g; bx.fillRect(0, 0, W, H);
-  const blob = (x, y, r, col) => {
-    const rg = bx.createRadialGradient(x, y, 0, x, y, r);
-    rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)');
-    bx.fillStyle = rg; bx.fillRect(x - r, y - r, r * 2, r * 2);
-  };
-  const area = Math.max(1, W * H / 250000);
-  for (let i = 0; i < 5 * area; i++) blob(rand(0, W), rand(0, H), rand(120, 320), 'rgba(60,58,55,0.12)');
-  for (let i = 0; i < 4 * area; i++) blob(rand(0, W), rand(0, H), rand(100, 300), 'rgba(170,168,162,0.10)');
-  // grain
-  for (let i = 0; i < W * H / 40; i++) {
-    const d = Math.random() < .55;
-    bx.fillStyle = d ? `rgba(40,38,35,${rand(.05, .16)})` : `rgba(210,206,200,${rand(.04, .1)})`;
-    const s = rand(.6, 1.6); bx.fillRect(rand(0, W), rand(0, H), s, s);
+  // large-scale tonal variation from fractal noise, rendered small and smoothed up
+  const lw = Math.ceil(W / 3), lh = Math.ceil(H / 3), lc = document.createElement('canvas');
+  lc.width = lw; lc.height = lh;
+  const lx = lc.getContext('2d'), im = lx.createImageData(lw, lh), d = im.data;
+  for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+    const n = fbm(x / 70, y / 70), m = fbm(x / 9 + 50, y / 9);
+    const wet = clamp((fbm(x / 160 + 9, y / 160) - .45) * 3, 0, 1);
+    const v = 146 + (n - .5) * 46 + (m - .5) * 16 - wet * 14;
+    const i = (y * lw + x) * 4;
+    d[i] = v + 1; d[i + 1] = v; d[i + 2] = v - 3 + wet * 3; d[i + 3] = 255;
   }
-  // old dried footprint trails
-  for (let n = 0; n < 18 * area; n++) {
-    let x = rand(0, W), y = rand(0, H), a = rand(0, TAU);
-    for (let i = 0; i < 40; i++) {
-      a += rand(-.12, .12); x += Math.cos(a) * 6; y += Math.sin(a) * 6;
-      footprint(bx, x + Math.cos(a + 1.57) * (i % 2 ? 2 : -2), y + Math.sin(a + 1.57) * (i % 2 ? 2 : -2), a, .11, 1);
+  lx.putImageData(im, 0, 0);
+  bx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  bx.imageSmoothingQuality = 'high';
+  bx.drawImage(lc, 0, 0, W, H);
+
+  const area = Math.max(1, W * H / 250000);
+  // fine grain
+  for (let i = 0; i < W * H / 18; i++) {
+    const dark = Math.random() < .55, s = rand(.5, 1.3);
+    bx.fillStyle = dark ? `rgba(55,52,48,${rand(.04, .14)})` : `rgba(215,212,206,${rand(.03, .09)})`;
+    bx.fillRect(rand(0, W), rand(0, H), s, s);
+  }
+  // patches of small pits in the mud (lit from the top-left)
+  for (let c = 0; c < 22 * area; c++) {
+    const cx = rand(0, W), cy = rand(0, H), r = rand(25, 90);
+    for (let i = 0; i < r * 1.1; i++) {
+      const a = rand(0, TAU), q = Math.sqrt(Math.random()) * r, x = cx + Math.cos(a) * q, y = cy + Math.sin(a) * q, s = rand(.5, 1.2);
+      bx.fillStyle = 'rgba(225,222,216,.12)'; bx.beginPath(); bx.arc(x - .5, y - .5, s, 0, TAU); bx.fill();
+      bx.fillStyle = 'rgba(48,45,42,.2)'; bx.beginPath(); bx.arc(x + .3, y + .3, s * .85, 0, TAU); bx.fill();
     }
   }
-  // vignette
-  const v = bx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .3, W / 2, H / 2, Math.max(W, H) * .75);
-  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(20,18,16,0.28)');
+  // old footprint trails
+  for (let n = 0; n < 22 * area; n++) {
+    let x = rand(0, W), y = rand(0, H), a = -Math.PI / 2 + rand(-.8, .8);
+    for (let i = 0; i < 50; i++) {
+      a += rand(-.1, .1); x += Math.cos(a) * 5; y += Math.sin(a) * 5;
+      const sd = i % 2 ? 1.6 : -1.6;
+      footprint(bx, x + Math.cos(a + 1.57) * sd, y + Math.sin(a + 1.57) * sd, a, .12, .9);
+    }
+  }
+  const v = bx.createRadialGradient(W / 2, H * .55, Math.min(W, H) * .35, W / 2, H / 2, Math.max(W, H) * .8);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(25,23,20,0.3)');
   bx.fillStyle = v; bx.fillRect(0, 0, W, H);
 }
 
+// webbed print: dark imprint with a lit rim
 function footprint(c, x, y, a, alpha, s) {
-  c.strokeStyle = `rgba(45,42,38,${alpha})`; c.lineWidth = .9 * s; c.beginPath();
-  for (const o of [-.5, 0, .5]) { c.moveTo(x, y); c.lineTo(x + Math.cos(a + o) * 2.4 * s, y + Math.sin(a + o) * 2.4 * s); }
-  c.stroke();
+  c.save(); c.translate(x, y); c.rotate(a); c.scale(s, s);
+  c.fillStyle = `rgba(222,219,213,${alpha * .7})`;
+  c.beginPath(); c.moveTo(-.6, -.4); c.lineTo(2.2, -1.6); c.lineTo(2.4, 1.2); c.closePath(); c.fill();
+  c.fillStyle = `rgba(52,48,44,${alpha})`;
+  c.beginPath(); c.moveTo(-.4, 0); c.lineTo(2.4, -1.3); c.lineTo(2.1, 0); c.lineTo(2.4, 1.3); c.closePath(); c.fill();
+  c.restore();
 }
+
+/* ---------------- body sprites (pre-rendered, rotated at draw time) ---------------- */
+const SPR = 12, SPW = 16, SPH = 10;   // px per unit, sprite size in units
+function bodySprite(pal) {
+  const c = document.createElement('canvas'); c.width = SPW * SPR; c.height = SPH * SPR;
+  const g = c.getContext('2d');
+  g.translate(SPW / 2 * SPR, SPH / 2 * SPR); g.scale(SPR, SPR);
+  // crossed black primaries at the tail
+  g.fillStyle = pal.tips;
+  for (const s of [-1, 1]) { g.beginPath(); g.moveTo(-2.5, s * 1.5); g.quadraticCurveTo(-5.6, s * 1.2, -6.6, -s * .15); g.quadraticCurveTo(-5, s * .4, -2.5, s * .4); g.fill(); }
+  // teardrop body
+  const body = new Path2D();
+  body.moveTo(4.6, 0);
+  body.bezierCurveTo(4.4, 2.6, 1.2, 3, -.8, 2.6);
+  body.bezierCurveTo(-3.2, 2.1, -5, .9, -5.4, 0);
+  body.bezierCurveTo(-5, -.9, -3.2, -2.1, -.8, -2.6);
+  body.bezierCurveTo(1.2, -3, 4.4, -2.6, 4.6, 0);
+  const rg = g.createRadialGradient(.6, -.9, .2, 0, 0, 5.6);
+  rg.addColorStop(0, pal.hi); rg.addColorStop(.55, pal.body); rg.addColorStop(1, pal.edge);
+  g.fillStyle = rg; g.fill(body);
+  g.save(); g.clip(body);
+  // folded wing coverts along the back, slightly pinker
+  g.fillStyle = pal.cov;
+  for (const s of [-1, 1]) { g.beginPath(); g.ellipse(-1.6, s * 1.55, 3.4, 1.05, s * .08, 0, TAU); g.fill(); }
+  // scapular feather texture
+  g.strokeStyle = pal.line; g.lineWidth = .12;
+  for (let i = 0; i < 7; i++) { const x = -3.8 + i * .9; for (const s of [-1, 1]) { g.beginPath(); g.arc(x, s * 1.6, .7, s > 0 ? -1.2 : .3, s > 0 ? -.3 : 1.2); g.stroke(); } }
+  // top light / lower shade
+  const sg = g.createLinearGradient(0, -3, 0, 3);
+  sg.addColorStop(0, 'rgba(255,255,255,.25)'); sg.addColorStop(.6, 'rgba(255,255,255,0)'); sg.addColorStop(1, 'rgba(70,40,45,.18)');
+  g.fillStyle = sg; g.fillRect(-6, -3, 12, 6);
+  g.restore();
+  g.strokeStyle = 'rgba(80,55,58,.22)'; g.lineWidth = .14; g.stroke(body);
+  return c;
+}
+const palettes = [];
+for (let i = 0; i < 7; i++) {
+  const p = i / 6;
+  palettes.push({
+    hi: `hsl(350,40%,${98 - p * 2}%)`, body: `hsl(352,${30 + p * 40}%,${93 - p * 6}%)`, edge: `hsl(352,${30 + p * 35}%,${82 - p * 6}%)`,
+    cov: `hsla(352,${60 + p * 30}%,${80 - p * 6}%,.55)`, line: 'rgba(150,90,100,.18)', tips: '#1d1515',
+    neck: `hsl(352,${20 + p * 35}%,${95 - p * 5}%)`, w1: `hsl(353,${70 + p * 15}%,${86 - p * 6}%)`, w2: `hsl(355,${80 + p * 8}%,${62 - p * 5}%)`, w3: `hsl(356,85%,${52 - p * 4}%)`,
+    leg: `hsla(348,${40 + p * 15}%,${70 - p * 6}%,.75)`,
+  });
+}
+palettes.push({ hi: '#bdb8b1', body: '#a29d96', edge: '#857f78', cov: 'rgba(110,104,97,.55)', line: 'rgba(60,55,50,.3)', tips: '#3a3530',
+  neck: '#b0aaa3', w1: '#c3bdb5', w2: '#9a938b', w3: '#7e7770', leg: '#6f6a64', juv: true });
+const sprites = palettes.map(bodySprite);
 
 /* ---------------- birds ---------------- */
 function makeBird(x, y) {
-  const juv = Math.random() < .045, pink = Math.random();
+  const pi = Math.random() < .045 ? palettes.length - 1 : Math.floor(Math.random() * (palettes.length - 1));
   return {
     x, y, h: flock.h + rand(-.3, .3), v: 0, off: rand(-.25, .25), size: rand(.88, 1.1), seed: rand(0, 100),
-    step: rand(0, TAU), feed: 0, mode: 'walk', modeT: rand(2, 14), nextPeck: 1,
+    pal: palettes[pi], spr: sprites[pi], neckSide: Math.random() < .5 ? -1 : 1,
+    step: rand(0, TAU), feed: 0, mode: 'walk', modeT: rand(2, 14), gait: rand(.85, 1.15),
     w: 0, wv: 0, open: false, lastHit: -99, hold: .8, openStart: -99, flap: 0, flapAmp: 0, startle: 0, wasOpen: false, ruffle: 0,
-    juv,
-    cBody: juv ? '#8f8a84' : `hsl(352,${30 + pink * 50}%,${94 - pink * 7}%)`,
-    cNeck: juv ? '#a19c95' : `hsl(352,${20 + pink * 40}%,${96 - pink * 4}%)`,
-    cWing1: juv ? '#b3ada6' : `hsl(${355 + rand(-4, 4)},85%,${78 + rand(-4, 4)}%)`,
-    cWing2: juv ? '#8a847d' : `hsl(${356 + rand(-4, 4)},82%,${58 + rand(-5, 5)}%)`,
-    cLeg: juv ? 'rgba(90,86,80,.85)' : `rgba(214,120,138,.85)`,
   };
 }
 
 const persp = y => lerp(.8, 1.12, clamp(y / H, 0, 1));   // drone looks slightly forward: far birds smaller
+const scaleOf = b => K * b.size * persp(b.y);
 
 function syncBirdCount() {
   const n = Math.round(clamp(W * H / (44 * 44 * K * K), 40, 420));
@@ -104,18 +177,17 @@ function syncBirdCount() {
 function resize() {
   W = innerWidth; H = innerHeight; DPR = Math.min(devicePixelRatio || 1, 2);
   for (const c of [cv, bg, tr]) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR); }
+  sh.width = Math.ceil(W * SHS); sh.height = Math.ceil(H * SHS);
   cv.style.width = W + 'px'; cv.style.height = H + 'px';
   K = clamp(Math.min(W, H) / 480, 1, 1.6);
   tx.setTransform(DPR, 0, 0, DPR, 0, 0);
   paintBackground(); syncBirdCount();
 }
 
-const scaleOf = b => K * b.size * persp(b.y);
-
 function hits(b, px, py) {
   const k = scaleOf(b), dx = px - b.x, dy = py - b.y, c = Math.cos(-b.h), s = Math.sin(-b.h);
   const lx = (dx * c - dy * s) / k, ly = (dx * s + dy * c) / k;
-  const ry = 7 + Math.min(1, b.w) * 14;
+  const ry = 7 + Math.min(1, b.w) * 16;
   return ((lx - 3) / 12) ** 2 + (ly / ry) ** 2 < 1;
 }
 
@@ -135,7 +207,7 @@ function update(b, t, dt) {
   const feedT = b.mode === 'feed' && b.startle < .1 && b.w < .05 ? 1 : 0;
   b.feed += (feedT - b.feed) * Math.min(1, dt * (feedT ? 1.8 : 4));
 
-  // wings
+  // wings: quick spread with slight overshoot, slower fold
   if (b.open && t - b.lastHit > b.hold && t - b.openStart > .9) b.open = false;
   const target = b.open ? 1 : 0, ks = b.open ? 110 : 24, cs = b.open ? 12.5 : 9.4;
   b.wv += (ks * (target - b.w) - cs * b.wv) * dt; b.w += b.wv * dt;
@@ -161,98 +233,169 @@ function update(b, t, dt) {
   const turn = (.6 + b.startle * 1.5) * dt * lerp(1, .3, b.feed);
   b.h += clamp(angDiff(b.h, Math.atan2(dy, dx)), -turn, turn);
 
-  let spd = lerp(7.5, 1.2, b.feed) * (1 + b.startle * 2.4) * k;
+  const spd = lerp(7.5, 1.2, b.feed) * b.gait * (1 + b.startle * 2.4) * k;
   b.v += (spd - b.v) * Math.min(1, dt * 1.8);
   b.x += Math.cos(b.h) * b.v * dt; b.y += Math.sin(b.h) * b.v * dt;
   b.startle = Math.max(0, b.startle - dt * .45);
 
   // wrap: the flock streams through the frame
-  const m = 30 * K;
+  const m = 34 * K;
   if (b.y < -m) { b.y = H + m; b.x = rand(0, W); } else if (b.y > H + m) { b.y = -m; b.x = rand(0, W); }
   if (b.x < -m) { b.x = W + m; b.y = rand(0, H); } else if (b.x > W + m) { b.x = -m; b.y = rand(0, H); }
 
-  // footsteps leave prints
   const prev = Math.sin(b.step);
   b.step += b.v * dt / (2.2 * k);
   if (prev * Math.sin(b.step) < 0 && b.v > .5) {
     const f = feet(b, k)[Math.sin(b.step) > 0 ? 0 : 1];
-    footprint(tx, f.x, f.y, b.h, b.juv ? .25 : .3, k * .9);
+    footprint(tx, f.x, f.y, b.h, .32, k * .55);
   }
 }
 
 // feet sit on the ground "below" the body: the camera looks down at an angle
 function feet(b, k) {
-  const gx = b.x - 1.5 * k, gy = b.y + 11 * k, ph = b.h + Math.PI / 2, mv = Math.min(1, b.v / (2 * k));
+  const gx = b.x - 1.2 * k, gy = b.y + 11 * k, ph = b.h + Math.PI / 2, mv = Math.min(1, b.v / (2 * k));
   return [1, -1].map(sd => {
-    const st = Math.sin(b.step + (sd > 0 ? 0 : Math.PI)) * 1.8 * k * mv;
-    return { x: gx + Math.cos(ph) * sd * 1.1 * k + Math.cos(b.h) * st, y: gy + Math.sin(ph) * sd * 1.1 * k + Math.sin(b.h) * st };
+    const ph2 = b.step + (sd > 0 ? 0 : Math.PI), st = Math.sin(ph2) * 1.8 * k * mv;
+    return { x: gx + Math.cos(ph) * sd * 1 * k + Math.cos(b.h) * st, y: gy + Math.sin(ph) * sd * 1 * k + Math.sin(b.h) * st,
+      lift: Math.max(0, Math.cos(ph2)) * mv };
   });
 }
 
-/* ---------------- drawing ---------------- */
-function drawGround(b) {
-  const k = scaleOf(b), f = feet(b, k), w = Math.min(1, b.w);
-  // soft blob shadow, cast down-left onto the mud
-  const sx = b.x - 3 * k, sy = b.y + 15 * k;
-  ctx.save(); ctx.translate(sx, sy); ctx.rotate(b.h * .35);
-  ctx.fillStyle = 'rgba(52,50,48,.22)';
-  ctx.beginPath(); ctx.ellipse(0, 0, (6 + w * 9) * k, (4.2 + w * 2) * k, 0, 0, TAU); ctx.fill();
-  ctx.fillStyle = 'rgba(52,50,48,.3)';
-  ctx.beginPath(); ctx.ellipse(0, 0, (4 + w * 6) * k, 2.8 * k, 0, 0, TAU); ctx.fill();
-  ctx.restore();
-  // legs
-  ctx.strokeStyle = b.cLeg; ctx.lineWidth = .75 * k; ctx.lineCap = 'round'; ctx.beginPath();
-  for (const p of f) { ctx.moveTo(b.x - .5 * k, b.y + .5 * k); ctx.lineTo(p.x, p.y); }
-  ctx.stroke();
+function headPose(b, t) {
+  const bob = Math.sin(b.step * 2) * .45 * (1 - b.feed);
+  return {
+    x: lerp(11.8 + bob, 7, b.feed) - Math.min(1, b.w) * .8,
+    y: Math.sin(t * 2.5 + b.seed) * .7 * b.feed,
+    cy: lerp(.5, 1.1, b.feed) * b.neckSide,
+  };
 }
 
-function wing(c, b, s, w, span) {
-  const L = 21 * w * span;
-  if (L < .4) return;
-  const ry = s * 1.6, tipx = lerp(1, -2.2, w), tipy = ry + s * L;
-  c.beginPath();
-  c.moveTo(2.2, ry);
-  c.quadraticCurveTo(2.6, ry + s * L * .55, tipx, tipy);
-  c.quadraticCurveTo(-3.6, ry + s * L * .5, -3.2, s * 1.2);
-  c.closePath();
-  const g = c.createLinearGradient(0, ry, 0, tipy);
-  g.addColorStop(0, b.cWing1); g.addColorStop(.35, b.cWing2); g.addColorStop(1, b.cWing2);
-  c.fillStyle = g; c.fill();
-  // black primaries on the outer third, with splayed tips
-  c.save(); c.clip();
-  c.fillStyle = b.juv ? '#3c3834' : '#17110f';
-  c.fillRect(-8, ry + s * L * .64, 14, s * L);
-  c.restore();
-  c.fillStyle = b.juv ? '#3c3834' : '#17110f'; c.beginPath();
-  for (let i = 0; i < 3; i++) {
-    const fy = ry + s * L * (.8 + i * .07), fx = lerp(-2.6, tipx - .4, i / 2);
-    c.moveTo(fx + .9, fy - s * .5); c.lineTo(fx - 1.6, fy + s * .3); c.lineTo(fx + .9, fy + s * .6);
+/* ---------------- wings (feather-built, in units where body length = 10) ---------------- */
+function drawWing(c, b, side, w, spanF, shadow) {
+  c.save(); c.scale(.245, .245);           // geometry authored at 5x scale
+  const Sx = 6, Sy = side * 8;
+  const L1 = lerp(8, 15, w), L2 = lerp(8, 19, w), L3 = lerp(10, 26, w);
+  const a1 = lerp(2.95, 1.35, w), a2 = lerp(3.0, 1.55, w), a3 = lerp(3.08, 1.9, w);
+  const P = [[Sx, Sy]];
+  let x = Sx, y = Sy;
+  for (const [a, L] of [[a1, L1], [a2, L2], [a3, L3]]) { x += Math.cos(a) * L; y += side * Math.sin(a) * L; P.push([x, y]); }
+  for (const p of P) p[1] = Sy + (p[1] - Sy) * spanF;
+
+  const N = 16, F = [];
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1), tt = .3 + u * 2.7, seg = Math.min(2, Math.floor(tt)), f = tt - seg;
+    const fx = lerp(P[seg][0], P[seg + 1][0], f), fy = lerp(P[seg][1], P[seg + 1][1], f);
+    const fo = u < .55 ? Math.PI - .1 - u * .3 : lerp(Math.PI - .28, 2.45, (u - .55) / .45);
+    const fa = lerp(Math.PI + .2 * u, fo, w);
+    const len = lerp(lerp(6, 10, u), u < .55 ? lerp(16, 18, u / .55) : lerp(20, 24, (u - .55) / .45), w);
+    F.push([fx, fy, fx + Math.cos(fa) * len, fy + side * Math.sin(fa) * len * spanF, u]);
   }
+  // black flight feathers, outer ones splayed
+  c.fillStyle = shadow ? '#000' : b.pal.tips;
+  c.beginPath();
+  for (let i = N - 1; i >= 0; i--) feather(c, F[i][0], F[i][1], F[i][2], F[i][3], F[i][4] > .6 ? lerp(3.2, 4.2, w) : 4.6);
   c.fill();
+  // coverts: deep coral layer, then paler lesser coverts toward the leading edge
+  const layer = (qf, fill) => {
+    c.beginPath(); c.moveTo(Sx - 6, Sy * .5);
+    for (const p of P) c.lineTo(p[0], p[1]);
+    for (let i = N - 1; i >= 0; i--) {
+      const f = F[i], u = f[4], q = qf * (u < .55 ? .82 : lerp(.82, .32, (u - .55) / .45));
+      c.lineTo(lerp(f[0], f[2], q), lerp(f[1], f[3], q));
+    }
+    c.closePath(); c.fillStyle = fill; c.fill();
+  };
+  if (shadow) { layer(1, '#000'); c.restore(); return; }
+  const g1 = c.createLinearGradient(P[0][0], P[0][1], P[0][0] - 14, P[0][1] + side * 4);
+  g1.addColorStop(0, b.pal.w2); g1.addColorStop(1, b.pal.w3);
+  layer(1, g1);
+  layer(.62, b.pal.w2);
+  const g3 = c.createRadialGradient(Sx, Sy, 1, Sx, Sy, 14 + 26 * w);
+  g3.addColorStop(0, b.pal.w1); g3.addColorStop(1, b.pal.w2);
+  layer(.32, g3);
+  // feather edge texture across the coverts
+  if (w > .25) {
+    c.strokeStyle = `rgba(120,10,30,${.22 * Math.min(1, w)})`; c.lineWidth = .7; c.beginPath();
+    for (const qf of [.32, .62]) for (let i = 0; i < N; i++) {
+      const f = F[i], u = f[4], q = qf * (u < .55 ? .82 : lerp(.82, .32, (u - .55) / .45));
+      const px = lerp(f[0], f[2], q), py = lerp(f[1], f[3], q);
+      c.moveTo(px, py); c.lineTo(lerp(f[0], f[2], q * .8), lerp(f[1], f[3], q * .8));
+    }
+    c.stroke();
+    // light catching the leading edge
+    c.strokeStyle = `rgba(255,235,235,${.45 * Math.min(1, w)})`; c.lineWidth = 1.1; c.beginPath();
+    c.moveTo(P[0][0], P[0][1]); for (const p of P) c.lineTo(p[0], p[1]); c.stroke();
+  }
+  c.restore();
+}
+function feather(c, bx_, by_, tx_, ty_, wd) {
+  const dx = tx_ - bx_, dy = ty_ - by_, L = Math.hypot(dx, dy) || 1, nx = -dy / L * wd, ny = dx / L * wd;
+  c.moveTo(bx_ + nx * .5, by_ + ny * .5);
+  c.quadraticCurveTo(bx_ + dx * .6 + nx, by_ + dy * .6 + ny, tx_, ty_);
+  c.quadraticCurveTo(bx_ + dx * .6 - nx, by_ + dy * .6 - ny, bx_ - nx * .5, by_ - ny * .5);
+  c.closePath();
+}
+
+/* ---------------- drawing ---------------- */
+function spanOf(b) { return 1 - .45 * b.flapAmp * (.5 - .5 * Math.cos(b.flap)); }
+
+// silhouette shadow cast down onto the mud, drawn into the low-res layer
+function drawShadow(b, t) {
+  const k = scaleOf(b), f = feet(b, k), w = clamp(b.w, 0, 1.06);
+  const gx = (f[0].x + f[1].x) / 2 - 2.5 * k, gy = (f[0].y + f[1].y) / 2 + 6 * k;
+  sx.lineCap = 'round'; sx.strokeStyle = '#000'; sx.lineWidth = .9 * k; sx.beginPath();
+  for (const p of f) { sx.moveTo(p.x, p.y); sx.lineTo(gx, gy); }
+  sx.stroke();
+  sx.save(); sx.translate(gx, gy); sx.scale(1, .82); sx.rotate(b.h); sx.scale(k * 1.08, k * 1.08);
+  sx.fillStyle = '#000';
+  sx.beginPath(); sx.ellipse(-.4, 0, 5.4, 2.9, 0, 0, TAU); sx.fill();
+  const hp = headPose(b, t);
+  sx.lineWidth = 1.4; sx.beginPath(); sx.moveTo(3, 0); sx.quadraticCurveTo(hp.x * .6, hp.cy, hp.x + 1, hp.y); sx.stroke();
+  sx.beginPath(); sx.arc(hp.x + 1, hp.y, 1.4, 0, TAU); sx.fill();
+  if (w > .01) { const sp = spanOf(b); drawWing(sx, b, -1, w, sp, true); drawWing(sx, b, 1, w, sp, true); }
+  sx.restore();
+}
+
+function drawLegs(b) {
+  const k = scaleOf(b), f = feet(b, k), hipx = b.x - .4 * k, hipy = b.y + .6 * k;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const p of f) {
+    // the "knee" (really the ankle) bends backward as the foot lifts
+    const kx = lerp(hipx, p.x, .5) - Math.cos(b.h) * (.6 + p.lift * 1.6) * k, ky = lerp(hipy, p.y, .5) - Math.sin(b.h) * (.6 + p.lift * 1.6) * k - p.lift * .8 * k;
+    const fy = p.y - p.lift * 1.2 * k;
+    ctx.strokeStyle = b.pal.leg; ctx.lineWidth = .55 * k;
+    ctx.beginPath(); ctx.moveTo(hipx, hipy); ctx.lineTo(kx, ky); ctx.lineTo(p.x, fy); ctx.stroke();
+    ctx.fillStyle = b.pal.leg; ctx.beginPath(); ctx.arc(kx, ky, .45 * k, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(p.x + Math.cos(b.h) * .6 * k, fy + Math.sin(b.h) * .6 * k, 1.1 * k, .55 * k, b.h, 0, TAU); ctx.fill();
+  }
 }
 
 function drawBird(b, t) {
   const k = scaleOf(b), w = clamp(b.w, 0, 1.06);
-  const span = 1 - .45 * b.flapAmp * (.5 - .5 * Math.cos(b.flap));
-  ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.h + Math.sin(t * 40) * .05 * b.ruffle); ctx.scale(k, k);
+  const sway = Math.sin(b.step) * .18 * (1 - b.feed);
+  ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.h + Math.sin(t * 40) * .05 * b.ruffle + sway * .05); ctx.scale(k, k);
+  ctx.translate(0, sway);
 
-  wing(ctx, b, -1, w, span); wing(ctx, b, 1, w, span);
-
-  // folded wing: dark primaries just visible at the tail
-  ctx.fillStyle = b.juv ? '#4a4540' : 'rgba(30,22,22,.75)';
-  ctx.beginPath(); ctx.ellipse(-4.6, 0, 1.8, 1.3 * (1 - w * .6), 0, 0, TAU); ctx.fill();
+  if (w > .01) { const sp = spanOf(b); drawWing(ctx, b, -1, w, sp, false); drawWing(ctx, b, 1, w, sp, false); }
   // body
-  ctx.fillStyle = b.cBody;
-  ctx.beginPath(); ctx.ellipse(-.4, 0, 5 + b.ruffle * .6, 2.6 + b.ruffle * .5, 0, 0, TAU); ctx.fill();
-  if (!b.juv) { ctx.fillStyle = 'rgba(255,255,255,.45)'; ctx.beginPath(); ctx.ellipse(.2, -.6, 3, 1.2, 0, 0, TAU); ctx.fill(); }
-  // neck straight ahead (shorter when the head is down feeding)
-  const bob = Math.sin(b.step * 2) * .5 * (1 - b.feed);
-  const hx = lerp(11.5 + bob, 7, b.feed), hy = Math.sin(t * 2.5 + b.seed) * .6 * b.feed;
-  ctx.strokeStyle = b.cNeck; ctx.lineCap = 'round'; ctx.lineWidth = 1.15;
-  ctx.beginPath(); ctx.moveTo(3.5, 0); ctx.quadraticCurveTo(hx * .7, hy * .3 + .4, hx, hy); ctx.stroke();
-  ctx.fillStyle = b.cNeck; ctx.beginPath(); ctx.arc(hx, hy, 1.25, 0, TAU); ctx.fill();
-  ctx.strokeStyle = '#231a1a'; ctx.lineWidth = .9;
-  ctx.beginPath(); ctx.moveTo(hx + 1, hy); ctx.lineTo(hx + 2.6, hy + .25); ctx.stroke();
+  const r = 1 + b.ruffle * .1;
+  ctx.drawImage(b.spr, -SPW / 2 * r, -SPH / 2 * r, SPW * r, SPH * r);
+  // neck: long, thin, slightly curved, lit on top
+  const hp = headPose(b, t);
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = b.pal.juv ? '#8e8881' : 'rgba(150,110,115,.55)'; ctx.lineWidth = 1.35;
+  ctx.beginPath(); ctx.moveTo(3.4, .15); ctx.quadraticCurveTo(hp.x * .62, hp.cy + .15, hp.x, hp.y + .15); ctx.stroke();
+  ctx.strokeStyle = b.pal.neck; ctx.lineWidth = 1.05;
+  ctx.beginPath(); ctx.moveTo(3.4, 0); ctx.quadraticCurveTo(hp.x * .62, hp.cy, hp.x, hp.y); ctx.stroke();
+  // head and bent beak (pale with black tip)
+  const ux = 1, uy = (hp.y - hp.cy) * .08;
+  ctx.fillStyle = b.pal.neck; ctx.beginPath(); ctx.ellipse(hp.x + .2, hp.y, 1.45, 1.15, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(120,80,85,.25)'; ctx.beginPath(); ctx.ellipse(hp.x + .3, hp.y + .35, 1.2, .6, 0, 0, TAU); ctx.fill();
+  const bl = lerp(2.8, 1.8, b.feed), bxp = hp.x + 1.3, byp = hp.y;
+  ctx.fillStyle = '#e6d6c9';
+  ctx.beginPath(); ctx.moveTo(bxp, byp - .6); ctx.lineTo(bxp + bl * .6, byp - .4 + uy); ctx.lineTo(bxp + bl * .6, byp + .4 + uy); ctx.lineTo(bxp, byp + .6); ctx.fill();
+  ctx.fillStyle = '#1a1414';
+  ctx.beginPath(); ctx.moveTo(bxp + bl * .58, byp - .42 + uy); ctx.lineTo(bxp + bl * ux, byp + uy * 1.5); ctx.lineTo(bxp + bl * .58, byp + .42 + uy); ctx.fill();
   ctx.restore();
 }
 
@@ -291,18 +434,31 @@ function frame(now) {
   }
   for (const b of birds) update(b, t, dt);
 
-  // footprints slowly fade back into the mud
   if (++frameN % 20 === 0) {
-    tx.globalCompositeOperation = 'destination-out'; tx.fillStyle = 'rgba(0,0,0,.035)'; tx.fillRect(0, 0, W, H);
+    tx.globalCompositeOperation = 'destination-out'; tx.fillStyle = 'rgba(0,0,0,.03)'; tx.fillRect(0, 0, W, H);
     tx.globalCompositeOperation = 'source-over';
   }
 
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bg, 0, 0, W, H);
   ctx.drawImage(tr, 0, 0, W, H);
-  for (const b of birds) drawGround(b);
-  const order = birds.slice().sort((a, b) => (a.w > .01) - (b.w > .01) || a.w - b.w);
+
+  // soft shadows: drawn opaque at low resolution, then blended once
+  sx.setTransform(SHS, 0, 0, SHS, 0, 0); sx.clearRect(0, 0, W, H);
+  for (const b of birds) drawShadow(b, t);
+  sx.globalCompositeOperation = 'source-in'; sx.fillStyle = '#2b2925'; sx.fillRect(0, 0, W, H);
+  sx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = .42; ctx.drawImage(sh, 0, 0, W, H); ctx.globalAlpha = 1;
+
+  const order = birds.slice().sort((a, b) => (a.w > .01) - (b.w > .01) || a.y - b.y || a.w - b.w);
+  for (const b of order) drawLegs(b);
   for (const b of order) drawBird(b, t);
+
+  // atmospheric haze toward the far (top) edge
+  const hz = ctx.createLinearGradient(0, 0, 0, H * .45);
+  hz.addColorStop(0, 'rgba(196,195,192,.22)'); hz.addColorStop(1, 'rgba(196,195,192,0)');
+  ctx.fillStyle = hz; ctx.fillRect(0, 0, W, H * .45);
 
   requestAnimationFrame(frame);
 }
